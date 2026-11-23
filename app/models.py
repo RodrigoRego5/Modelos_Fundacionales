@@ -11,7 +11,9 @@ def build_lightgbm(params=None):
 def build_tabpfn(params=None, apikey=None):
     import tabpfn_client
     from tabpfn_client import TabPFNClassifier
-    access_token = apikey or os.getenv("TABPFN_TOKEN") or os.getenv("TABPFN_API_KEY")
+    access_token = next((value.strip() for value in (
+        apikey, os.getenv("TABPFN_TOKEN"), os.getenv("TABPFN_API_KEY")
+    ) if value and value.strip()), None)
     if access_token:
         tabpfn_client.set_access_token(access_token)
     return TabPFNClassifier(**(params or {}))

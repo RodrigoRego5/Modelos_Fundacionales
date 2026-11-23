@@ -1,12 +1,28 @@
 """Registro común de configuración, contexto, métricas y tiempos."""
 
 import logging
+from time import sleep
 
 import mlflow
 
 from .datasets import PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
+
+
+def retry_permission_error(operation, *args, **kwargs):
+    """Reintenta solo bloqueos de acceso, sin repetir entrenamientos ni errores remotos.
+
+    Windows puede impedir un reemplazo atómico mientras otro lector tiene el
+    archivo abierto. Se mantiene el error si el bloqueo persiste (~3 segundos).
+    """
+    for attempt in range(8):
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError:
+            if attempt == 7:
+                raise
+            sleep(min(0.05 * 2**attempt, 0.5))
 
 
 def start_run(config, model_name, *, tags=None, tracking_uri=None, nested=False):

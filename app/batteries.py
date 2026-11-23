@@ -19,7 +19,7 @@ from .models import MODEL_NAMES
 from .optimization import search_folds, threshold_folds
 from .partitions import fingerprint, make_partitions, validate_train_size
 from .pipeline import _versions, run_pipeline
-from .tracking import start_run
+from .tracking import retry_permission_error, start_run
 
 
 def _seed(value, label):
@@ -185,20 +185,21 @@ def _log_results(plan, records, run):
     writer = csv.DictWriter(buffer, fieldnames=columns)
     writer.writeheader()
     writer.writerows(rows)
-    mlflow.log_text(buffer.getvalue(), "results.csv")
+    retry_permission_error(mlflow.log_text, buffer.getvalue(), "results.csv")
     summary = {"run_id": run.info.run_id, "experiment_id": run.info.experiment_id,
                "plan_id": plan["plan_id"], "total": len(rows),
                **{status: sum(row["status"] == status for row in rows)
                   for status in ("pending", "running", "completed", "failed", "interrupted")}}
-    mlflow.log_dict(summary, "summary.json")
+    retry_permission_error(mlflow.log_dict, summary, "summary.json")
     return summary
 
 
-def run_battery(config_path, *, tracking_uri=None):
+def run_battery(config_path, *, tracking_uri=None, on_progress=None):
     """Una invocación crea un run padre y ejecuciones hijas secuenciales.
 
     Validamos la matriz completa antes de entrenar. Cada job ajusta de nuevo
     modelo y preprocesador; un fallo se registra y permite continuar al resto.
+    on_progress recibe copias del resumen persistido, al inicio y tras cada job.
     """
     plan = build_plan(config_path)
     battery = plan["battery"]
@@ -210,6 +211,8 @@ def run_battery(config_path, *, tracking_uri=None):
                          "battery_id": plan["plan_id"]}) as parent:
         mlflow.log_dict(plan, "plan.json")
         summary = _log_results(plan, records, parent)
+        if on_progress is not None:
+            on_progress(dict(summary))
         print(f"Batería {battery['name']}: {len(plan['jobs'])} ejecuciones; "
               f"run padre de MLflow: {parent.info.run_id}", flush=True)
         for index, job in enumerate(plan["jobs"], start=1):
@@ -237,6 +240,8 @@ def run_battery(config_path, *, tracking_uri=None):
                 raise
             finally:
                 summary = _log_results(plan, records, parent)
+                if on_progress is not None:
+                    on_progress(dict(summary))
         mlflow.set_tag("battery_status", "completed_with_failures" if summary["failed"] else "completed")
     if summary["failed"]:
         mlflow.MlflowClient().set_terminated(parent.info.run_id, status="FAILED")
