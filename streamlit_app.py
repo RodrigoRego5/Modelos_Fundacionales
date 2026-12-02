@@ -7,18 +7,17 @@ import sys
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pandas as pd
 import streamlit as st
 import yaml
-from mlflow import MlflowClient
 
-from app.comparison import LABELS, aggregate_results, log_comparison, paired_results
+from app.comparison import LABELS, PLOT_TIMINGS, aggregate_results, boxplot_png
+from app.batteries import variant_config
 from app.conditions import select_features
 from app.config import load_config, validate_config
 from app.dashboard import (
-    DATASETS, TRACKING_URI, estimate_fits, list_batteries, make_variants,
+    DATASETS, count_runs, estimate_fits, list_batteries,
     parse_mapping, parse_numbers, persist_upload, read_battery, read_progress, read_upload,
     save_request, tabpfn_auth_failed,
 )
@@ -42,14 +41,13 @@ def uploaded_data(content, filename, separator, header):
 @st.cache_data(ttl=15, show_spinner=False)
 def saved_results(run_id):
     table, summary, plan = read_battery(run_id)
-    client = MlflowClient(tracking_uri=TRACKING_URI)
-    images = {}
-    with TemporaryDirectory() as directory:
-        for artifact in client.list_artifacts(run_id, "comparison"):
-            if artifact.path.endswith(".png"):
-                path = client.download_artifacts(run_id, artifact.path, directory)
-                images[Path(artifact.path).stem] = Path(path).read_bytes()
-    return table, summary, plan, images
+    return table, summary, plan
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def cached_boxplot(table, column):
+    """Boxplot por variante con la etiqueta de la métrica o fase seleccionada."""
+    return boxplot_png(table, column)
 
 
 def dataset_section():
@@ -119,110 +117,159 @@ def dataset_section():
     return config, X, upload_frame, metadata
 
 
+def variant_editor(config, X, variant_id):
+    """Las claves estables conservan cada editor al añadir o eliminar variantes."""
+    prefix = f"variant_{variant_id}_"
+    def key(name):
+        return prefix + name
+
+    default_name = {0: "LightGBM base", 1: "TabPFN base"}.get(variant_id, f"Variante {variant_id + 1}")
+    variant = {"name": st.text_input("Nombre de la variante", default_name, key=key("name")).strip()}
+    model = st.selectbox("Modelo", ["lightgbm", "tabpfn"],
+                         index=1 if variant_id == 1 else 0, key=key("model"))
+    variant["model"] = model
+    tabs = st.tabs(["Preprocesamiento y variables", "Modelo", "Optimización", "Robustez", "Semillas"])
+    with tabs[0]:
+        sizes_text = st.text_input("Tamaños de entrenamiento", "1.0", key=key("sizes"),
+                                  help="Enteros = filas; decimales = fracción de train. Usa 1.0 para todo.")
+        left, right = st.columns(2)
+        variant["preprocessing"] = {
+            "numerical_missing": left.selectbox("Imputación numérica", ["median", "mean", "most_frequent"], key=key("imputation")),
+            "categorical_encoding": right.selectbox("Codificación categórica", ["one_hot", "ordinal"], key=key("encoding")),
+        }
+        variant["features"] = {"mode": st.selectbox(
+            "Variables incluidas", ["all", "numeric", "categorical"], key=key("features"),
+            format_func=lambda x: {"all": "Todas", "numeric": "Numéricas", "categorical": "Categóricas"}[x])}
+        st.caption("Para comparar otro preprocesamiento, añade otra variante.")
+    with tabs[1]:
+        original = config.get("models", {}).get(model, {})
+        left, right = st.columns(2)
+        if model == "lightgbm":
+            params = {
+                "n_estimators": left.number_input("Árboles", 1, 10000, int(original.get("n_estimators", 200)), key=key("trees")),
+                "learning_rate": right.number_input("Learning rate", 0.001, 1.0, float(original.get("learning_rate", 0.05)), format="%.3f", key=key("rate")),
+                "num_leaves": left.number_input("Número de hojas", 2, 4096, 31, key=key("leaves")),
+                "max_depth": right.number_input("Profundidad máxima (-1 = sin límite)", -1, 100, -1, key=key("depth")),
+                "n_jobs": left.number_input("Hilos (-1 = todos)", -1, 128, -1, key=key("threads")),
+                "verbosity": -1,
+            }
+        else:
+            params = {
+                "n_estimators": left.number_input("Estimadores del ensemble", 1, 64, 4, key=key("ensemble")),
+                "softmax_temperature": right.number_input("Temperatura softmax", 0.01, 10.0, 0.9, key=key("temperature")),
+                "balance_probabilities": left.checkbox("Equilibrar probabilidades", key=key("balance")),
+                "average_before_softmax": right.checkbox("Promediar antes de softmax", key=key("average")),
+            }
+            st.caption("TabPFN utiliza un servicio remoto.")
+        extra = st.text_area("Otros parámetros (YAML)", "{}", key=key(f"extra_{model}"))
+        st.caption("El YAML prevalece sobre los controles. La semilla efectiva se configura en la pestaña Semillas.")
+    optimization = None
+    threshold = None
+    with tabs[2]:
+        if st.checkbox("Optimizar hiperparámetros", key=key("tune")):
+            left, middle, right = st.columns(3)
+            n_iter = left.number_input("Candidatos (máximo)", 1, 100, 4, key=key("iterations"))
+            folds = middle.number_input("Folds de hiperparámetros", 2, 10, 3, key=key("folds"))
+            scoring = right.selectbox("Métrica de búsqueda", METRIC_NAMES, format_func=lambda value: LABELS[value], key=key("scoring"))
+            default_space = ("num_leaves: [15, 31]\nlearning_rate: [0.03, 0.1]"
+                             if model == "lightgbm" else "softmax_temperature: [0.7, 0.9]\nbalance_probabilities: [false, true]")
+            space = st.text_area("Espacio de búsqueda (YAML)", default_space, key=key(f"space_{model}"))
+            optimization = {"n_iter": n_iter, "cv_folds": folds, "scoring": scoring,
+                            "random_state": st.number_input("Semilla de búsqueda", 0, 2**32 - 1, 456, key=key("search_seed"))}
+        if st.checkbox("Optimizar umbral con probabilidades out-of-fold", key=key("tune_threshold")):
+            left, middle, right = st.columns(3)
+            threshold = {
+                "scoring": left.selectbox("Objetivo del umbral", ["f1", "recall"], key=key("threshold_scoring")),
+                "cv_folds": middle.number_input("Folds de umbral", 2, 10, 3, key=key("threshold_folds")),
+                "random_state": right.number_input("Semilla de umbral", 0, 2**32 - 1, 789, key=key("threshold_seed")),
+            }
+            if threshold["scoring"] == "recall":
+                threshold["min_precision"] = st.slider("Precisión mínima OOF", 0.01, 1.0, 0.30, 0.01, key=key("precision"))
+        st.caption("Solo se usa train: primero se ajustan hiperparámetros y después el umbral.")
+    variant["perturbation"] = {}
+    with tabs[3]:
+        if st.checkbox("Aplicar perturbaciones al entrenamiento", key=key("perturb")):
+            left, right = st.columns(2)
+            # Las categorías declaradas no deben ofrecerse como variables continuas.
+            numeric = X.select_dtypes(include="number").columns
+            categories = config.get("features", {}).get("categorical_columns", [])
+            noise_options = [] if variant["features"]["mode"] == "categorical" else [c for c in numeric if c not in categories]
+            variant["perturbation"] = {
+                "numeric_noise_std": left.number_input("Ruido gaussiano (× desviación estándar de train)", 0.0, 5.0, 0.1, 0.05, key=key("noise")),
+                "noise_columns": right.multiselect("Variables continuas a perturbar", noise_options, key=key("noise_columns")),
+                "missing_fraction": left.slider("Fracción de ausentes artificiales", 0.0, 0.9, 0.0, 0.05, key=key("missing")),
+                "positive_keep_fraction": right.slider("Fracción de positivos conservada", 0.05, 1.0, 1.0, 0.05, key=key("positives")),
+                "seed": st.number_input("Semilla de perturbación", 0, 2**32 - 1, 123, key=key("perturb_seed")),
+            }
+        st.caption("Las perturbaciones afectan solo a train, también dentro de cada fold. Para una referencia limpia, crea otra variante.")
+    with tabs[4]:
+        left, right = st.columns(2)
+        variant["sampling_seed"] = left.number_input("Semilla de submuestreo", 0, 2**32 - 1, 123, key=key("sampling_seed"))
+        variant["model_seed"] = right.number_input("Semilla del modelo", 0, 2**32 - 1, 42, key=key("model_seed"))
+        st.caption("Con el mismo tamaño y semilla de submuestreo, las variantes reciben las mismas filas de train.")
+    # Validar después de dibujar todos los controles para que siempre se puedan corregir.
+    variant["train_sizes"] = parse_numbers(sizes_text)
+    variant["model_params"] = {**params, **parse_mapping(extra, f"Parámetros de {variant['name']}")}
+    if optimization:
+        optimization["param_distributions"] = {model: parse_mapping(space, "Espacio de búsqueda")}
+    variant["optimization"] = optimization
+    variant["threshold_optimization"] = threshold
+    return variant
+
+
 def configuration_section(config, X):
     st.header("2. Configuración de la experimentación")
-    st.caption("LightGBM y TabPFN compartirán particiones, tamaños y condiciones. El test se reserva para la evaluación final.")
+    st.caption("Cada variante tiene su propia configuración. Todas comparten las semillas de partición, la fracción de test y las métricas.")
     left, right = st.columns(2)
     seeds_text = left.text_input("Semillas de partición", "10, 20, 30")
     config["split"]["test_size"] = right.slider("Fracción de test", 0.1, 0.5, 0.2, 0.05)
-    metrics = st.multiselect("Métricas a comparar", METRIC_NAMES,
-                            default=["roc_auc", "f1", "balanced_accuracy", "average_precision"],
-                            format_func=lambda value: LABELS[value])
-    with st.expander("Preprocesamiento y variables", expanded=True):
-        sizes_text = st.text_input("Tamaños de entrenamiento", "200, 0.5, 1.0",
-                                   help="Enteros = filas; decimales = fracción del entrenamiento disponible. Usa 1.0 para todo.")
+    config["evaluation"]["metrics"] = st.multiselect(
+        "Métricas a comparar", METRIC_NAMES, default=["roc_auc", "f1", "balanced_accuracy", "average_precision"],
+        format_func=lambda value: LABELS[value])
+    with st.expander("Identificación en MLflow"):
         left, right = st.columns(2)
-        imputations = left.multiselect("Imputación numérica", ["median", "mean", "most_frequent"], default=["median"])
-        encodings = right.multiselect("Codificación categórica", ["one_hot", "ordinal"], default=["one_hot"])
-        config["features"]["mode"] = st.selectbox("Variables incluidas", ["all", "numeric", "categorical"],
-                                                 format_func=lambda x: {"all": "Todas", "numeric": "Numéricas", "categorical": "Categóricas"}[x])
-        st.caption("Se cruzan todas las imputaciones y codificaciones seleccionadas. Cada ajuste aprende su preprocesamiento solo con train.")
-    with st.expander("Parámetros de los modelos"):
-        left, right = st.columns(2)
-        original = config.get("models", {}).get("lightgbm", {})
-        with left:
-            st.markdown("**LightGBM**")
-            lightgbm = {
-                "n_estimators": st.number_input("Árboles", 1, 10000, int(original.get("n_estimators", 200))),
-                "learning_rate": st.number_input("Learning rate", 0.001, 1.0, float(original.get("learning_rate", 0.05)), format="%.3f"),
-                "num_leaves": st.number_input("Número de hojas", 2, 4096, 31),
-                "max_depth": st.number_input("Profundidad máxima (-1 = sin límite)", -1, 100, -1),
-                "n_jobs": st.number_input("Hilos (-1 = todos)", -1, 128, -1),
-                "verbosity": -1,
-            }
-            lgb_extra = st.text_area("Otros parámetros LightGBM (YAML)", "{}", key="lgb_extra")
-        with right:
-            st.markdown("**TabPFN · servicio remoto**")
-            tabpfn = {
-                "n_estimators": st.number_input("Estimadores del ensemble", 1, 64, 4),
-                "softmax_temperature": st.number_input("Temperatura softmax", 0.01, 10.0, 0.9),
-                "balance_probabilities": st.checkbox("Equilibrar probabilidades"),
-                "average_before_softmax": st.checkbox("Promediar antes de softmax"),
-            }
-            tab_extra = st.text_area("Otros parámetros TabPFN (YAML)", "{}", key="tab_extra")
-            st.caption("Las semillas se controlan en el bloque de reproducibilidad. Los parámetros YAML adicionales prevalecen sobre los controles.")
-    optimization = None
-    threshold = None
-    with st.expander("Optimización de hiperparámetros y umbral"):
-        tune_params = st.checkbox("Optimizar hiperparámetros")
-        if tune_params:
-            left, middle, right = st.columns(3)
-            n_iter = left.number_input("Candidatos por modelo (máximo)", 1, 100, 4)
-            cv_folds = middle.number_input("Folds de hiperparámetros", 2, 10, 3)
-            scoring = right.selectbox("Métrica de búsqueda", METRIC_NAMES, format_func=lambda value: LABELS[value])
-            space_text = st.text_area("Espacios de búsqueda por modelo (YAML)",
-                "lightgbm:\n  num_leaves: [15, 31]\n  learning_rate: [0.03, 0.1]\n"
-                "tabpfn:\n  softmax_temperature: [0.7, 0.9]\n  balance_probabilities: [false, true]", height=180)
-            optimization = {"n_iter": n_iter, "cv_folds": cv_folds, "scoring": scoring,
-                            "random_state": st.number_input("Semilla de búsqueda", 0, 2**32 - 1, 456),
-                            "param_distributions": parse_mapping(space_text, "Espacios de búsqueda")}
-        tune_threshold = st.checkbox("Optimizar umbral con probabilidades out-of-fold")
-        if tune_threshold:
-            left, middle, right = st.columns(3)
-            threshold = {"scoring": left.selectbox("Objetivo del umbral", ["f1", "recall"]),
-                         "cv_folds": middle.number_input("Folds de umbral", 2, 10, 3),
-                         "random_state": right.number_input("Semilla de umbral", 0, 2**32 - 1, 789)}
-            if threshold["scoring"] == "recall":
-                threshold["min_precision"] = st.slider("Precisión mínima OOF", 0.01, 1.0, 0.30, 0.01)
-        st.caption("La búsqueda usa únicamente train. Si se activan ambas opciones, primero se ajustan hiperparámetros y después el umbral.")
-    perturbation = None
-    clean_reference = False
-    with st.expander("Ruido y robustez"):
-        if st.checkbox("Aplicar perturbaciones al entrenamiento"):
-            selected = select_features(X, config["features"])
-            left, right = st.columns(2)
-            noise = left.number_input("Ruido gaussiano (× desviación estándar de train)", 0.0, 5.0, 0.1, 0.05)
-            noise_columns = right.multiselect("Variables continuas a perturbar", selected.select_dtypes(include="number").columns)
-            missing = left.slider("Fracción de ausentes artificiales", 0.0, 0.9, 0.0, 0.05)
-            positives = right.slider("Fracción de positivos conservada", 0.05, 1.0, 1.0, 0.05)
-            perturbation = {"numeric_noise_std": noise, "noise_columns": noise_columns,
-                            "missing_fraction": missing, "positive_keep_fraction": positives,
-                            "seed": st.number_input("Semilla de perturbación", 0, 2**32 - 1, 123)}
-            clean_reference = st.checkbox("Incluir también una variante limpia", value=True)
-            st.caption("El ruido y los ausentes se aplican solo a train, también dentro de cada fold; test y validación permanecen intactos.")
-    with st.expander("Reproducibilidad y MLflow"):
-        left, right = st.columns(2)
-        sampling_seed = left.number_input("Semilla de submuestreo", 0, 2**32 - 1, 123)
-        model_seed = right.number_input("Semilla de los modelos", 0, 2**32 - 1, 42)
         experiment = left.text_input("Experimento MLflow", "streamlit_comparacion")
         name = right.text_input("Nombre de la batería", "comparacion_interactiva")
-    config["evaluation"]["metrics"] = metrics
-    config["models"] = {"lightgbm": {**lightgbm, **parse_mapping(lgb_extra, "LightGBM")},
-                        "tabpfn": {**tabpfn, **parse_mapping(tab_extra, "TabPFN")}}
-    # Las opciones desactivadas no heredan ajustes ocultos del YAML original.
+    config["tracking"] = {"experiment_name": experiment, "run_name": name}
     for field in ("optimization", "threshold_optimization", "perturbation"):
         config.pop(field, None)
-    config["tracking"] = {"experiment_name": experiment, "run_name": name}
-    variants = make_variants(imputations, encodings, perturbation=perturbation,
-                             clean_reference=clean_reference, optimization=optimization, threshold=threshold)
+
+    st.subheader("Variantes para comparar")
+    if "variant_ids" not in st.session_state:
+        st.session_state["variant_ids"] = [0, 1]
+        st.session_state["next_variant_id"] = 2
+    if st.button("Añadir variante"):
+        st.session_state["variant_ids"].append(st.session_state["next_variant_id"])
+        st.session_state["next_variant_id"] += 1
+    variants, errors = [], []
+    for variant_id in list(st.session_state["variant_ids"]):
+        title = st.session_state.get(f"variant_{variant_id}_name",
+                                    {0: "LightGBM base", 1: "TabPFN base"}.get(variant_id, f"Variante {variant_id + 1}"))
+        with st.expander(f"Variante · {title}", expanded=True):
+            if st.button("Eliminar variante", key=f"remove_{variant_id}",
+                         disabled=len(st.session_state["variant_ids"]) == 1):
+                st.session_state["variant_ids"].remove(variant_id)
+                st.rerun()
+            try:
+                variants.append(variant_editor(config, X, variant_id))
+            except (ValueError, yaml.YAMLError) as error:
+                errors.append(f"{title}: {error}")
+                st.error(errors[-1])
+    if errors:
+        raise ValueError("Corrige las variantes indicadas.")
+    names = [variant["name"] for variant in variants]
+    if any(not name for name in names) or len(set(names)) != len(names):
+        raise ValueError("Cada variante necesita un nombre no vacío y único.")
+    battery = {
+        "name": name, "datasets": [], "models": list(dict.fromkeys(v["model"] for v in variants)),
+        "split_seeds": parse_numbers(seeds_text, seeds=True), "train_sizes": [1.0],
+        "sampling_seed": 123, "model_seed": 42, "variants": variants,
+        "tracking": {"experiment_name": experiment},
+    }
+    config = validate_config(config)
     for variant in variants:
-        validate_config({**config, **{k: v for k, v in variant.items() if k != "name"}})
-    if optimization and set(optimization["param_distributions"]) != {"lightgbm", "tabpfn"}:
-        raise ValueError("Indica espacios de búsqueda para LightGBM y TabPFN.")
-    battery = {"name": name, "datasets": [], "models": ["lightgbm", "tabpfn"],
-               "split_seeds": parse_numbers(seeds_text, seeds=True), "train_sizes": parse_numbers(sizes_text),
-               "sampling_seed": sampling_seed, "model_seed": model_seed,
-               "variants": variants, "tracking": {"experiment_name": experiment}}
+        effective = variant_config(config, battery, variant, variant["model"])
+        select_features(X, effective.get("features", {}))
     return config, battery
 
 
@@ -321,23 +368,22 @@ def results_section():
         st.info("Ejecuta una batería o selecciona una anterior en el historial para ver la comparación.")
         return
     try:
-        table, summary, plan, images = saved_results(run_id)
+        table, summary, plan = saved_results(run_id)
     except Exception as error:
         st.warning(f"Todavía no se pueden leer los artefactos de esta batería: {error}")
         return
     st.subheader(plan["battery"]["name"])
     st.caption(f"Resultados guardados · {', '.join(sorted(table['dataset'].unique()))} · Run {run_id}")
-    paired = paired_results(table)
     columns = st.columns(4)
     columns[0].metric("Ejecuciones previstas", summary["total"])
     columns[1].metric("Completadas", summary["completed"])
     columns[2].metric("Fallidas", summary["failed"])
-    columns[3].metric("Pares comparables", len(paired) // 2)
+    columns[3].metric("Variantes", table["variant"].nunique())
     base_url = st.session_state.get("mlflow_ui", "http://localhost:5000").rstrip("/")
     if base_url.startswith(("http://", "https://")):
         st.link_button("Abrir batería en MLflow", f"{base_url}/#/experiments/{summary['experiment_id']}/runs/{run_id}")
-    if summary["failed"] or len(paired) != summary["completed"]:
-        st.warning("La comparación utiliza solo pares completados de ambos modelos. La tabla conserva también los fallos y ejecuciones sin pareja.")
+    if summary["failed"]:
+        st.warning("Los boxplots incluyen las ejecuciones completadas de cada variante. Los fallos pueden dejar distintas semillas y cantidades de repeticiones por grupo; consulta la tabla completa.")
     if tabpfn_auth_failed(table):
         st.error("TabPFN ha rechazado el token (HTTP 401). Introduce un token vigente en el campo de contraseña "
                  "y vuelve a ejecutar la comparación. Ese campo tiene prioridad sobre las variables de entorno. "
@@ -349,37 +395,50 @@ def results_section():
             st.dataframe(failures[columns], hide_index=True, width="stretch")
     if summary.get("pending") or summary.get("running") or summary.get("interrupted"):
         st.info("Esta batería está incompleta. Actualiza el historial para consultar su progreso.")
-    st.caption("Media ± desviación estándar entre semillas, no intervalos de confianza. Los tamaños y variantes se muestran por separado. Con una sola semilla no hay estimación de dispersión.")
-    if not images and not paired.empty:
-        if st.button("Generar gráficas de esta batería y guardarlas en MLflow"):
-            try:
-                with st.spinner("Generando informe a partir de los artefactos existentes…"):
-                    log_comparison(run_id)
-                saved_results.clear()
-                st.rerun()
-            except Exception as error:
-                st.error(f"No se pudo generar el informe: {error}")
-    tabs = st.tabs(["Métricas", "Tiempos", "Diferencias pareadas", "Tabla y configuración"])
-    for tab, key in zip(tabs[:3], ["metrics", "timings", "paired_differences"]):
-        with tab:
-            if key in images:
-                st.image(images[key], width="stretch")
-                st.download_button("Descargar gráfica PNG", images[key], f"{run_id}_{key}.png", "image/png", key=f"download_{key}")
+    st.caption("Una caja por variante y un punto por ejecución. Si configuraste varios tamaños de entrenamiento, se agrupan en la misma caja.")
+    completed = table.loc[table["status"].eq("completed")]
+    # Leer las métricas de la ejecución guardada, no de los controles actuales.
+    metrics = list(dict.fromkeys(
+        metric for job in plan.get("jobs", [])
+        for metric in job["config"]["evaluation"]["metrics"]
+    ))
+    if not metrics:
+        metrics = [column.removeprefix("metric.") for column in table if column.startswith("metric.")]
+    left, right = st.columns(2)
+    for container, options, label, labels, key, prefix in (
+        (left, metrics, "Métrica del boxplot",
+         {metric: LABELS.get(metric, metric) for metric in metrics}, f"result_metric_{run_id}", "metric."),
+        (right, [column for column in PLOT_TIMINGS if column in table], "Tiempo del boxplot",
+         PLOT_TIMINGS, f"result_time_{run_id}", ""),
+    ):
+        with container:
+            if not options:
+                st.info("No hay datos guardados disponibles para este boxplot.")
+                continue
+            selected = st.selectbox(label, options, format_func=lambda value, names=labels: names[value], key=key)
+            column = prefix + selected
+            # Se genera desde results.csv, sin volver a ejecutar los modelos.
+            data = cached_boxplot(table, column)
+            if data:
+                st.image(data, width="stretch")
+                filename = column.replace(".", "_")
+                st.download_button("Descargar boxplot PNG", data, f"{run_id}_{filename}.png",
+                                   "image/png", key=f"download_{filename}")
             else:
-                st.info("No hay una gráfica guardada para esta batería. Puedes consultar los datos en la tabla; las baterías nuevas generan el informe automáticamente.")
-            if key == "timings":
-                st.caption("TabPFN utiliza un servicio remoto: sus tiempos incluyen red y servicio. LightGBM se ejecuta localmente. La duración total incluye optimización y preparación, pero no todo el registro de artefactos.")
-    with tabs[3]:
-        st.markdown("**Resumen de pares completos**")
-        st.dataframe(aggregate_results(paired), hide_index=True, width="stretch")
+                st.info("No hay ejecuciones completadas con datos para este boxplot.")
+    st.caption("Entrenamiento: ajuste final (fit). Inferencia: predict + predict_proba sobre test. "
+               "Duración total: también incluye preparación, inicialización, búsquedas de hiperparámetros y umbral, "
+               "evaluación y parte del registro. TabPFN incluye red y servicio remoto.")
+    with st.expander("Tablas y configuración"):
+        st.markdown("**Resumen de ejecuciones completadas**")
+        st.dataframe(aggregate_results(completed), hide_index=True, width="stretch")
         st.markdown("**Todas las ejecuciones**")
         st.dataframe(table, hide_index=True, width="stretch")
         st.download_button("Descargar resultados CSV", table.to_csv(index=False).encode("utf-8"),
                            f"{run_id}_results.csv", "text/csv")
         st.download_button("Descargar plan reproducible JSON", json.dumps(plan, ensure_ascii=False, indent=2),
                            f"{run_id}_plan.json", "application/json")
-        with st.expander("Configuración registrada"):
-            st.json(plan["battery"])
+        st.json(plan["battery"])
 
 
 def main():
@@ -391,16 +450,17 @@ def main():
         if dataset:
             config, X, upload_frame, metadata = dataset
             config, battery = configuration_section(config, X)
-            count = 2 * len(battery["split_seeds"]) * len(battery["train_sizes"]) * len(battery["variants"])
+            count = count_runs(battery)
             st.info(f"{count} ejecuciones finales · {len(battery['variants'])} variantes · {estimate_fits(battery)} ajustes de modelo en total.")
             has_token = any(os.getenv(key, "").strip() for key in ("TABPFN_TOKEN", "TABPFN_API_KEY"))
             token = st.text_input("Token TabPFN (opcional si ya está en el entorno)", type="password", key="tabpfn_token")
             st.caption("El token introducido aquí prevalece sobre el del entorno. Pega únicamente el token, sin comillas ni el prefijo Bearer.")
             st.caption("TabPFN enviará los datos preprocesados a su servicio remoto. El token solo se transmite al proceso de ejecución; no se escribe en configuraciones ni en MLflow.")
-            if not (has_token or token.strip()):
-                st.info("Configura TABPFN_TOKEN / TABPFN_API_KEY o introduce un token para ejecutar ambos modelos.")
+            needs_token = "tabpfn" in battery["models"]
+            if needs_token and not (has_token or token.strip()):
+                st.info("Configura TABPFN_TOKEN / TABPFN_API_KEY o introduce un token para ejecutar las variantes TabPFN.")
             if st.button("Ejecutar comparación", type="primary", width="stretch",
-                         disabled="active_job" in st.session_state or not (has_token or token.strip())):
+                         disabled="active_job" in st.session_state or (needs_token and not (has_token or token.strip()))):
                 launch(config, battery, upload_frame, metadata, token)
                 st.rerun()
     except (ValueError, KeyError, OSError, yaml.YAMLError, pd.errors.ParserError) as error:

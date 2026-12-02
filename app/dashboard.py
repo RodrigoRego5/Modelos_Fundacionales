@@ -18,6 +18,7 @@ import yaml
 from mlflow import MlflowClient
 
 from .config import validate_config
+from .batteries import variant_models
 from .datasets import PROJECT_ROOT
 from .partitions import validate_train_size
 
@@ -131,17 +132,23 @@ def make_variants(imputations, encodings, *, perturbation=None, clean_reference=
 
 def estimate_fits(battery):
     """Número de ajustes, incluyendo candidatos/folds y el ajuste final."""
-    per_partition = 0
+    total = 0
     for variant in battery["variants"]:
         search = variant.get("optimization")
         threshold = variant.get("threshold_optimization")
-        for model in battery["models"]:
+        for model in variant_models(battery, variant):
             fits = 1 + (threshold["cv_folds"] if threshold else 0)
             if search:
                 space = search["param_distributions"][model]
                 fits += min(search["n_iter"], prod(len(v) for v in space.values())) * search["cv_folds"]
-            per_partition += fits
-    return per_partition * len(battery["split_seeds"]) * len(battery["train_sizes"])
+            total += fits * len(variant.get("train_sizes", battery["train_sizes"]))
+    return total * len(battery["split_seeds"])
+
+
+def count_runs(battery):
+    return len(battery["split_seeds"]) * sum(
+        len(variant_models(battery, variant)) * len(variant.get("train_sizes", battery["train_sizes"]))
+        for variant in battery["variants"])
 
 
 def save_request(config, battery, *, root=WORK_DIR, metadata=None):

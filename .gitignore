@@ -10,6 +10,7 @@ results/
 .ruff_cache/
 docs/
 token.txt
-tests/*
+tests/
+graficas/
 !tests/test_dashboard.py
 !tests/test_streamlit_app.py

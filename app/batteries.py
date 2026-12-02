@@ -70,15 +70,50 @@ def load_battery_config(path):
     names = set()
     for variant in variants:
         _mapping(variant, "variant", {"name", "preprocessing", "features", "perturbation", "optimization",
-                                        "threshold_optimization"}, {"name"})
+                                        "threshold_optimization", "model", "model_params", "train_sizes",
+                                        "sampling_seed", "model_seed"}, {"name"})
         name = variant["name"]
         if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError("Cada variante necesita un nombre no vacío y único.")
         names.add(name)
+        if "model" in variant and variant["model"] not in config["models"]:
+            raise ValueError("variant.model debe pertenecer a battery.models.")
+        if "model_params" in variant:
+            if "model" not in variant or not isinstance(variant["model_params"], dict):
+                raise ValueError("variant.model_params requiere un modelo y un mapa de parámetros.")
+        for key in ("sampling_seed", "model_seed"):
+            if key in variant:
+                _seed(variant[key], f"variant.{key}")
+        if "train_sizes" in variant:
+            sizes = variant["train_sizes"]
+            if not isinstance(sizes, list) or not sizes:
+                raise ValueError("variant.train_sizes debe ser una lista no vacía.")
+            for size in sizes:
+                validate_train_size(size)
         for key in ("preprocessing", "features", "perturbation"):
             if key in variant and not isinstance(variant[key], dict):
                 raise ValueError(f"variant.{key} debe ser un mapa.")
     return config
+
+
+def variant_models(battery, variant):
+    return [variant["model"]] if "model" in variant else battery["models"]
+
+
+def variant_config(config, battery, variant, model_name):
+    """Resuelve los ajustes efectivos sin alterar el dataset ni el test común."""
+    result = deepcopy(config)
+    for key in ("preprocessing", "features", "perturbation"):
+        if key in variant:
+            result.setdefault(key, {}).update(deepcopy(variant[key]))
+    for key in ("optimization", "threshold_optimization"):
+        if key in variant:
+            result[key] = deepcopy(variant[key])
+    params = result.setdefault("models", {}).setdefault(model_name, {})
+    params.update(battery.get("model_params", {}).get(model_name, {}))
+    params.update(variant.get("model_params", {}))
+    params["random_state"] = variant.get("model_seed", battery.get("model_seed", 42))
+    return validate_config(result)
 
 
 def _source_fingerprint():
@@ -104,23 +139,14 @@ def build_plan(config_path):
         for split_seed in battery["split_seeds"]:
             split_config = deepcopy(config)
             split_config["split"]["random_state"] = split_seed
-            shared = make_partitions(X, y, split_config, battery["train_sizes"],
-                                     battery["sampling_seed"], dataset_sha256)
-            for partition in shared:
-                partition_id = partition["partition_id"]
-                partitions[partition_id] = partition
-                for variant in battery["variants"]:
-                    for model_name in battery["models"]:
-                        run_config = deepcopy(split_config)
-                        for key in ("preprocessing", "features", "perturbation"):
-                            if key in variant:
-                                run_config.setdefault(key, {}).update(variant[key])
-                        for key in ("optimization", "threshold_optimization"):
-                            if key in variant:
-                                run_config[key] = deepcopy(variant[key])
-                        params = run_config.setdefault("models", {}).setdefault(model_name, {})
-                        params.update(battery["model_params"].get(model_name, {}))
-                        params["random_state"] = battery["model_seed"]
+            for variant in battery["variants"]:
+                shared = make_partitions(X, y, split_config, variant.get("train_sizes", battery["train_sizes"]),
+                                         variant.get("sampling_seed", battery["sampling_seed"]), dataset_sha256)
+                for partition in shared:
+                    partition_id = partition["partition_id"]
+                    partitions[partition_id] = partition
+                    for model_name in variant_models(battery, variant):
+                        run_config = variant_config(split_config, battery, variant, model_name)
                         run_config["tracking"] = {
                             "experiment_name": battery["tracking"]["experiment_name"],
                             "run_name": (f"{battery['name']}__{config['name']}__{model_name}"
@@ -155,7 +181,8 @@ def _log_results(plan, records, run):
                "variant": job["variant"],
                "model": job["model_name"], "status": record["status"],
                "split_seed": partition["split_seed"],
-               "sampling_seed": partition["sampling_seed"], "model_seed": plan["battery"]["model_seed"],
+               "sampling_seed": partition["sampling_seed"],
+               "model_seed": job["config"]["models"][job["model_name"]]["random_state"],
                "train_size_requested": partition["train_size_requested"],
                "n_train": len(partition["train"]), "n_train_pool": len(partition["train_pool"]),
                "n_train_selected": len(partition["train"]),
@@ -224,7 +251,7 @@ def run_battery(config_path, *, tracking_uri=None, on_progress=None):
                     "partition_id": job["partition_id"], "variant": job["variant"],
                     "source_sha256": plan["source_sha256"],
                     "split_seed": partition["split_seed"], "sampling_seed": partition["sampling_seed"],
-                    "model_seed": battery["model_seed"]}
+                    "model_seed": job["config"]["models"][job["model_name"]]["random_state"]}
             try:
                 result = run_pipeline(job["config"], job["model_name"], partition=partition,
                                       run_tags=tags, tracking_uri=tracking_uri, nested=True)

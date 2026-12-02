@@ -15,7 +15,7 @@ app/
   batteries.py       # Baterías registradas en MLflow
   dashboard.py       # Adaptador de Streamlit: cargas, YAML e historial
   dashboard_worker.py # Proceso aislado para ejecutar baterías y publicar informes
-  comparison.py      # Pares comparables, agregados y gráficas desde MLflow
+  comparison.py      # Boxplots por variante y agregados desde MLflow
   partitions.py      # Particiones compartidas y tamaños de entrenamiento
   conditions.py      # Selección de variables y perturbaciones
   config.py          # Lectura de configuraciones
@@ -257,74 +257,175 @@ se registran como metadatos de la ejecución. No se modifican los datasets origi
 
 ### 2. Configuración de la experimentación
 
-| Bloque | Opciones |
+La interfaz empieza con dos variantes: **LightGBM base** (sin optimización ni
+perturbaciones) y **TabPFN base**. El tamaño de entrenamiento inicial es únicamente
+`1.0` (todo el train disponible), también al añadir variantes. «Añadir variante» crea otro editor independiente;
+puedes cambiar su modelo, renombrarlo y eliminarlo. No hay un máximo fijo de
+variantes y debe conservarse al menos una. Se permiten varias del mismo modelo,
+por ejemplo LightGBM base frente a LightGBM con búsqueda de hiperparámetros.
+
+**Configuración común:** semillas de partición, fracción de test y métricas.
+El dataset y su preparación de columnas también son comunes. El nombre de la
+batería y el experimento MLflow identifican el conjunto de ejecuciones.
+
+Cada variante tiene su propia configuración:
+
+| Pestaña | Opciones |
 | --- | --- |
-| Diseño | Semillas de partición, fracción de test y métricas |
-| Preprocesamiento y variables | Tamaños de entrenamiento, una o varias imputaciones (`median`, `mean`, `most_frequent`) y codificaciones (`one_hot`, `ordinal`) |
-| Variables | Todas, solo numéricas o solo categóricas, respetando las declaraciones del dataset |
-| Modelos | Controles habituales de LightGBM y TabPFN y parámetros adicionales en YAML |
-| Hiperparámetros | Búsqueda aleatoria acotada por modelo, espacios editables, candidatos, folds, métrica y semilla |
-| Umbral | F1 o recall con precisión mínima, folds y semilla independientes |
-| Robustez | Ruido gaussiano en columnas continuas explícitas, ausentes artificiales, submuestreo de positivos y referencia limpia opcional |
-| Reproducibilidad | Semillas de submuestreo y modelo, nombre de batería y experimento MLflow |
+| Preprocesamiento y variables | Tamaños de entrenamiento, una imputación (`median`, `mean`, `most_frequent`), una codificación (`one_hot`, `ordinal`) y variables: todas, numéricas o categóricas |
+| Modelo | LightGBM o TabPFN, controles habituales y parámetros adicionales en YAML |
+| Optimización | Búsqueda de hiperparámetros y ajuste del umbral opcionales, con sus propios candidatos, folds, métricas y semillas |
+| Robustez | Ruido gaussiano en columnas continuas explícitas, ausentes artificiales y submuestreo de positivos |
+| Semillas | Semilla de submuestreo y semilla del modelo |
 
-Las listas usan comas como separadores y punto decimal: `200, 0.5, 1.0` significa
-200 filas, la mitad y todo el entrenamiento disponible, respectivamente. `1` es
-un número de filas inválido; para usar todo el entrenamiento hay que escribir
-`1.0`. El test queda fijo dentro de cada semilla al variar el tamaño de train.
+Para comparar imputaciones, codificaciones o una condición limpia frente a otra
+perturbada, crea variantes diferentes. Las opciones de una variante no modifican
+las demás. Los nombres deben ser únicos y no vacíos.
 
-Las imputaciones, codificaciones y condiciones seleccionadas forman variantes
-de una misma batería. La interfaz muestra tanto el número de ejecuciones finales
-como los ajustes adicionales de validación cruzada. Los parámetros YAML adicionales
-prevalecen sobre los controles; la semilla efectiva de cada modelo siempre procede
-de «Semilla de los modelos», como en las baterías existentes. La búsqueda necesita
-un espacio para cada uno de los dos modelos.
+Las listas usan comas y punto decimal: `200, 0.5, 1.0` significa 200 filas, la
+mitad y todo el entrenamiento disponible. `1` es un número de filas inválido;
+para todo el entrenamiento hay que escribir `1.0`. El test es idéntico entre
+variantes para cada semilla de partición, incluso con tamaños o semillas de
+submuestreo distintos. Con igual tamaño y semilla de submuestreo, también se
+comparten las filas seleccionadas de train antes de aplicar las condiciones.
 
-«Ejecutar comparación» valida toda la matriz antes de entrenar y ejecuta
-LightGBM y TabPFN secuencialmente sobre las mismas particiones. Los fallos de un
-modelo se registran y la batería continúa. El entrenamiento usa un proceso
-separado para aislar el estado global de MLflow entre sesiones de Streamlit;
-la página muestra progreso al terminar cada ejecución. Una recarga completa o
-el cierre de la pestaña no cancela la batería: sus resultados se recuperan desde
-el historial. No hay cancelación ni reanudación automática de baterías parciales.
+Los parámetros YAML adicionales prevalecen sobre los controles; la semilla
+efectiva procede de «Semilla del modelo» de esa variante. El espacio de búsqueda
+solo contiene los parámetros del modelo elegido. Las métricas de búsqueda y del
+umbral son criterios internos de optimización; las métricas de test se eligen en
+el bloque común. La interfaz calcula el total de ejecuciones y de ajustes,
+incluidos los folds de ambas optimizaciones.
+
+«Ejecutar comparación» valida toda la matriz antes de entrenar y ejecuta las
+variantes secuencialmente. Solo se requiere token si alguna utiliza TabPFN.
+Los fallos se registran y la batería continúa. El entrenamiento usa un proceso
+separado para aislar el estado global de MLflow entre sesiones; la página muestra
+progreso al terminar cada ejecución. Una recarga completa o el cierre de la
+pestaña no cancela la batería: sus resultados se recuperan desde el historial.
+No hay cancelación ni reanudación automática de baterías parciales.
 
 La escritura de progreso y la actualización de resultados/resumen de MLflow
 reintentan los bloqueos temporales de acceso de Windows durante unos tres segundos.
 La lectura de progreso conserva el último estado si el archivo está temporalmente
-bloqueado. Los errores persistentes se siguen notificando; estos reintentos no
-repiten entrenamientos ni solicitudes fallidas de autenticación.
+bloqueado. Los errores persistentes se notifican; estos reintentos no repiten
+entrenamientos ni solicitudes fallidas de autenticación.
 
-La optimización conserva el protocolo existente: preprocesamiento y perturbaciones
-se ajustan dentro de cada fold usando solo su entrenamiento; los hiperparámetros
-se seleccionan antes del umbral y el test externo se usa únicamente al final.
+El preprocesamiento y las perturbaciones se ajustan dentro de cada fold usando
+solo su entrenamiento; los hiperparámetros se seleccionan antes del umbral y el
+test externo se usa únicamente al final.
+
+#### Formato reproducible de variantes
+
+El YAML de batería conserva la compatibilidad con las configuraciones anteriores:
+una variante sin `model` sigue cruzándose con todos los modelos de `models`.
+Los campos opcionales `train_sizes`, `sampling_seed` y `model_seed` prevalecen
+sobre los valores generales de la batería. `model_params` dentro de una variante
+es un mapa de parámetros del único `model` seleccionado:
+
+```yaml
+name: comparacion_variantes
+datasets: [configs/framingham.yaml]
+models: [lightgbm, tabpfn]
+split_seeds: [10, 20, 30]
+train_sizes: [1.0]  # Valor por defecto para variantes que no lo indiquen
+sampling_seed: 123
+model_seed: 42
+tracking:
+  experiment_name: streamlit_comparacion
+variants:
+  - name: LightGBM base
+    model: lightgbm
+    train_sizes: [200, 1.0]
+    model_params: {n_estimators: 400, learning_rate: 0.05}
+    optimization: null
+    threshold_optimization: null
+  - name: TabPFN base
+    model: tabpfn
+    train_sizes: [200, 1.0]
+    model_params: {n_estimators: 4}
+  - name: LightGBM alternativo
+    model: lightgbm
+    train_sizes: [1.0]
+    model_seed: 7
+    preprocessing: {numerical_missing: mean, categorical_encoding: ordinal}
+    model_params: {n_estimators: 200, num_leaves: 15}
+```
+
+Este ejemplo genera 15 ejecuciones: tres semillas por cinco combinaciones de
+variante y tamaño. La fracción de test y las métricas se toman del YAML del
+dataset; no se admiten como ajustes dentro de las variantes.
 
 ### 3. Resultados e historial
 
-La interfaz lee `results.csv`, `summary.json` y `plan.json` del run padre de MLflow.
-El informe incluye:
+La interfaz lee `results.csv`, `summary.json` y `plan.json` del run padre de MLflow
+y muestra **dos boxplots en paralelo**:
 
-- **Métricas de test** por modelo, variante y tamaño, con media y desviación
-  estándar entre semillas.
-- **Tiempos** de entrenamiento, inferencia, preprocesamiento, búsqueda de
-  hiperparámetros, búsqueda de umbral y duración total.
-- **Diferencias pareadas TabPFN − LightGBM** sobre la misma partición y variante.
-- Tabla agregada, tabla completa con errores y estados, descarga CSV, plan JSON
-  y gráficas PNG de alta resolución, generadas con Seaborn y Matplotlib.
+- **Métrica de test seleccionable** entre las elegidas al configurar esa batería.
+  Cambiarla no vuelve a entrenar ni depende de las métricas del formulario actual.
+- **Tiempo seleccionable** entre duración total, entrenamiento e inferencia, en
+  segundos. Cambiarlo actualiza el boxplot, su eje y el PNG descargable sin entrenar.
+  Solo se ofrecen tiempos presentes en la batería guardada.
 
-Solo se comparan pares completados de ambos modelos. Si uno falla, su pareja se
-excluye de los agregados comparativos, pero ambos registros permanecen en la tabla
-completa. No se mezclan tamaños ni variantes. Las barras muestran dispersión entre
-semillas, **no intervalos de confianza**; con una sola semilla no se estima
-dispersión. Los tiempos de TabPFN incluyen red y servicio remoto, mientras que
-LightGBM se ejecuta localmente. La duración total incluye carga y optimización,
-pero no todo el coste de escritura de artefactos.
+Cada gráfica muestra **una caja vertical por variante**, etiquetada únicamente
+con el nombre que le diste. Las cajas usan un color por variante, fondo oscuro,
+rejilla tenue y puntos a un lado, con el mismo diseño en Streamlit y los PNG de
+MLflow. Cada punto representa una ejecución completada; si una variante tiene
+varios tamaños de entrenamiento, se agrupan todos en su caja. En baterías antiguas
+también se agrupan los modelos y datasets que compartan el mismo nombre de variante.
+La tabla detallada conserva el desglose. La caja muestra Q1, mediana y Q3, y
+los bigotes llegan hasta los valores dentro de 1,5 veces el rango intercuartílico.
+Los puntos incluyen también los valores atípicos. Con una sola repetición no se puede estimar dispersión;
+los boxplots **no son intervalos de confianza**.
+
+Los resultados completados se muestran aunque otra variante falle, incluso si
+solo hay variantes de LightGBM. Los fallos pueden dejar distintas semillas y
+cantidades de observaciones entre grupos; la interfaz lo advierte y conserva
+todos los registros en la tabla. Los tiempos de TabPFN incluyen red y servicio
+remoto, mientras que LightGBM se ejecuta localmente.
+
+Se pueden descargar ambos boxplots como PNG, la tabla completa como CSV y el
+plan reproducible como JSON. «Tablas y configuración» incluye medias, desviaciones
+y recuentos, los tiempos desglosados, los errores y la configuración registrada.
 
 La barra lateral permite consultar las últimas 100 baterías de los experimentos
-locales, también las ejecutadas mediante CLI. Para una batería anterior sin
-gráficas, «Generar gráficas de esta batería y guardarlas en MLflow» crea el informe
-a partir de sus resultados, sin volver a entrenar. Las baterías nuevas de Streamlit
-guardan el informe automáticamente; si falla su generación, los resultados de
-entrenamiento siguen disponibles.
+locales, también las ejecutadas mediante CLI. Los boxplots se construyen a partir
+de los resultados guardados, por lo que también funcionan con baterías antiguas
+sin gráficas, sin volver a entrenar. Las baterías nuevas guardan además en MLflow
+un PNG por métrica y por tipo de tiempo (duración, entrenamiento e inferencia);
+si falla la generación de ese informe,
+los resultados de entrenamiento siguen disponibles.
+
+#### Qué mide cada tiempo
+
+| Selector | Campo registrado | Alcance |
+| --- | --- | --- |
+| Entrenamiento | `training_seconds` | Solo la llamada `fit` del modelo final, después de las búsquedas |
+| Inferencia | `inference_seconds` | Suma de `predict` y `predict_proba` sobre test, llamadas consecutivas sin calentamiento |
+| Duración total | `duration_seconds` | Carga, partición, preparación, inicialización, búsqueda de hiperparámetros, ajuste de umbral, entrenamiento final, inferencia, evaluación y parte del registro |
+
+La duración termina antes de escribir predicciones y el resumen final; tampoco
+incluye la generación de gráficas, la planificación de la batería ni todo MLflow.
+Es el mismo cronómetro del pipeline anterior a la reorganización de Streamlit.
+No se debe interpretar como duración de la batería ni como tiempo de entrenamiento.
+
+Activar el ajuste de umbral con tres folds añade tres ajustes y sus predicciones
+OOF; ese coste figura en `threshold_search_seconds`, dentro de la duración total,
+y no en el entrenamiento final. La búsqueda de hiperparámetros tiene su propio
+`search_seconds`. El resto de tiempos por fase se conserva en la tabla completa.
+
+En TabPFN remoto, `fit` envía los datos al servicio y espera a que termine esa
+fase. El cliente instalado documenta que, con el modo predeterminado
+`fit_preprocessors`, parte del trabajo del modelo se realiza durante la predicción.
+Así, un `fit` más rápido no implica menor duración total. La primera construcción
+del cliente también puede costar más por sus importaciones e inicialización.
+Las latencias del servidor y la red no se desglosan en los registros actuales.
+
+En LightGBM, `n_jobs: -1` usa todos los hilos disponibles, lo que puede añadir
+sobrecoste para datasets pequeños. Para investigar rendimiento, comparar los
+mismos datos, semilla, parámetros, tamaños y opciones de optimización, y repetir
+la medida con distintos números de hilos. La carga de la máquina y del servicio
+remoto no se registra, por lo que no permite atribuir con certeza una variación
+histórica de tiempo a una sola causa.
 
 ### Integración, artefactos y pruebas
 
@@ -333,8 +434,8 @@ entrenamiento siguen disponibles.
 | [streamlit_app.py](./streamlit_app.py) | Tres secciones, historial, lanzamiento y seguimiento |
 | [app/dashboard.py](./app/dashboard.py) | Adaptación a YAML, cargas propias, variantes y lectura de MLflow |
 | [app/dashboard_worker.py](./app/dashboard_worker.py) | Ejecución aislada mediante `run_battery` y generación del informe |
-| [app/comparison.py](./app/comparison.py) | Emparejado, agregación y gráficas desde resultados persistidos |
-| [app/batteries.py](./app/batteries.py) | Motor existente, ampliado con el callback opcional `on_progress` |
+| [app/comparison.py](./app/comparison.py) | Boxplots, agregación y compatibilidad de pares anteriores |
+| [app/batteries.py](./app/batteries.py) | Variantes independientes, particiones comunes y callback `on_progress` |
 
 Cada envío guarda configuraciones compatibles con la CLI en
 `results/streamlit/<id>/dataset.yaml` y `battery.yaml`, junto con metadatos,
@@ -345,13 +446,16 @@ referenciados; el plan JSON describe el experimento pero no contiene el dataset.
 
 Además de los artefactos habituales, el padre guarda `dashboard/` con la
 configuración enviada y los metadatos, y `comparison/` con las gráficas,
-`aggregate.csv`, `paired_differences.csv` y las notas metodológicas. Los datos
+`aggregate.csv` y las notas metodológicas. `paired_differences.csv` se conserva
+para los pares LightGBM/TabPFN de las baterías del formato anterior; puede estar
+vacío en comparaciones de variantes independientes. Los datos
 cargados permanecen en el almacenamiento local; no se adjuntan como artefactos
 a MLflow. `results/` sigue excluido de Git.
 
 Las nuevas pruebas [test_dashboard.py](./tests/test_dashboard.py) y
 [test_streamlit_app.py](./tests/test_streamlit_app.py) verifican cargas, variantes,
-coste de validación cruzada, pares incompletos, MLflow e interacción con Streamlit:
+coste de validación cruzada, test común, configuraciones y semillas independientes,
+fallos parciales, MLflow, gestión de variantes y selección de métricas en Streamlit:
 
 ```bash
 python -m unittest discover -s tests -v

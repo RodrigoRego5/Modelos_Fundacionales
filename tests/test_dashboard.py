@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -16,8 +17,8 @@ from sklearn.linear_model import LogisticRegression
 
 from app import tracking
 from app.batteries import _log_results, build_plan
-from app.comparison import aggregate_results, comparison_figures, paired_differences, paired_results
-from app.dashboard import (estimate_fits, make_variants, parse_numbers, persist_upload,
+from app.comparison import aggregate_results, comparison_figures, paired_differences, paired_results, variant_boxplot
+from app.dashboard import (count_runs, estimate_fits, make_variants, parse_numbers, persist_upload,
                            read_battery, read_progress, read_upload, save_request, tabpfn_auth_failed)
 from app.dashboard_worker import execute, write_progress
 from app.models import build_tabpfn
@@ -174,6 +175,84 @@ class DashboardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_plan(path)
 
+    def test_independent_variants_share_external_test_and_keep_effective_settings(self):
+        self.battery["variants"] = [
+            {"name": "Base", "model": "lightgbm", "train_sizes": [20, 1.0],
+             "model_params": {"n_estimators": 3}, "model_seed": 11},
+            {"name": "TabPFN", "model": "tabpfn", "train_sizes": [20], "model_seed": 12},
+            {"name": "Ajustada", "model": "lightgbm", "train_sizes": [1.0],
+             "sampling_seed": 999, "model_seed": 13,
+             "preprocessing": {"numerical_missing": "mean"},
+             "model_params": {"n_estimators": 5},
+             "optimization": {"n_iter": 3, "cv_folds": 2, "random_state": 1, "scoring": "f1",
+                              "param_distributions": {"lightgbm": {"num_leaves": [3, 7]}}}},
+        ]
+        original = deepcopy(self.config)
+        path = save_request(self.config, self.battery, root=self.root)
+        plan = build_plan(path)
+        self.assertEqual(len(plan["jobs"]), 8)
+        self.assertEqual(count_runs(self.battery), 8)
+        self.assertEqual(estimate_fits(self.battery), 16)
+        self.assertEqual(self.config, original)
+        for seed in self.battery["split_seeds"]:
+            jobs = [j for j in plan["jobs"] if j["config"]["split"]["random_state"] == seed]
+            partitions = [plan["partitions"][j["partition_id"]] for j in jobs]
+            self.assertTrue(all(p["test"] == partitions[0]["test"] for p in partitions))
+            small = [j for j in jobs if len(plan["partitions"][j["partition_id"]]["train"]) == 20]
+            self.assertEqual(small[0]["partition_id"], small[1]["partition_id"])
+            for job in jobs:
+                effective = job["config"]
+                self.assertEqual(effective["evaluation"], original["evaluation"])
+                params = effective["models"][job["model_name"]]
+                self.assertEqual(params["random_state"], {"Base": 11, "TabPFN": 12, "Ajustada": 13}[job["variant"]])
+                if job["variant"] == "Ajustada":
+                    self.assertEqual(params["n_estimators"], 5)
+                    self.assertEqual(effective["preprocessing"]["numerical_missing"], "mean")
+                elif job["variant"] == "Base":
+                    self.assertEqual(params["n_estimators"], 3)
+                    self.assertNotIn("optimization", effective)
+
+    def test_variant_schema_rejects_global_overrides_and_invalid_settings(self):
+        for override in ({"split_seeds": [1]}, {"split": {"test_size": 0.4}},
+                         {"evaluation": {"metrics": ["f1"]}}, {"model": "unknown"},
+                         {"train_sizes": []}, {"train_sizes": [20, 20]}, {"model_seed": -1},
+                         {"model_params": {"api_key": "do-not-log"}}):
+            self.battery["variants"] = [{"name": "Invalid", "model": "lightgbm", **override}]
+            path = save_request(self.config, self.battery, root=self.root)
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                build_plan(path)
+
+    def test_real_independent_variants_persist_seeds_and_report_without_pairs(self):
+        self.battery.update(models=["lightgbm"], split_seeds=[10], variants=[
+            {"name": "Base", "model": "lightgbm", "train_sizes": [20], "model_seed": 17},
+            {"name": "Alternativa", "model": "lightgbm", "train_sizes": [1.0],
+             "sampling_seed": 9, "model_seed": 18, "model_params": {"n_estimators": 4}},
+        ])
+        path = save_request(self.config, self.battery, root=self.root)
+        uri = "sqlite:///" + (self.root / "variants.db").as_posix()
+        previous = mlflow.get_tracking_uri()
+        try:
+            with patch.object(tracking, "PROJECT_ROOT", self.root):
+                self.assertEqual(execute(path, tracking_uri=uri), 0)
+            progress = read_progress(path.parent / "progress.json")
+            self.assertIsNone(progress["warning"])
+            frame, summary, _ = read_battery(progress["run_id"], uri)
+            self.assertEqual(summary["completed"], 2)
+            self.assertTrue(paired_results(frame).empty)
+            self.assertEqual(frame["model_seed"].tolist(), [17, 18])
+            self.assertEqual(frame["sampling_seed"].tolist(), [123, 9])
+            self.assertEqual(frame["test_sha256"].nunique(), 1)
+            client = mlflow.MlflowClient(tracking_uri=uri)
+            artifacts = {item.path for item in client.list_artifacts(progress["run_id"], "comparison")}
+            self.assertTrue({"comparison/metric_f1.png", "comparison/timings.png",
+                             "comparison/training_seconds.png", "comparison/inference_seconds.png"} <= artifacts)
+            children = client.search_runs([summary["experiment_id"]],
+                                         filter_string=f"tags.mlflow.parentRunId = '{progress['run_id']}'")
+            self.assertEqual({run.data.tags["model_seed"] for run in children}, {"17", "18"})
+        finally:
+            mlflow.set_tracking_uri(previous)
+            mlflow.MlflowClient(tracking_uri=uri)._tracking_client.store.engine.dispose()
+
     def test_worker_cli_runs_in_a_separate_process(self):
         self.battery.update(models=["lightgbm"], split_seeds=[10], train_sizes=[20])
         path = save_request(self.config, self.battery, root=self.root)
@@ -192,6 +271,25 @@ class DashboardTests(unittest.TestCase):
         finally:
             client._tracking_client.store.engine.dispose()
 
+    def test_boxplots_show_only_variant_names_and_pool_their_sizes(self):
+        frame = pd.DataFrame([
+            {"variant": name, "status": "completed", "train_size_requested": size,
+             "metric.f1": 0.1 * seed, "duration_seconds": seed,
+             "training_seconds": seed / 2, "inference_seconds": seed / 10}
+            for name in ("LightGBM base", "TabPFN") for size in (20, 40) for seed in (1, 2, 3)
+        ])
+        frame.loc[len(frame)] = {"variant": "Fallida", "status": "failed", "metric.f1": 0.99}
+        for column, label in (("metric.f1", "F1"), ("duration_seconds", "Duración total (s)"),
+                              ("training_seconds", "Entrenamiento (s)"), ("inference_seconds", "Inferencia (s)")):
+            figure = variant_boxplot(frame, column)
+            axis = figure.axes[0]
+            self.assertEqual([label.get_text() for label in axis.get_xticklabels()], ["LightGBM base", "TabPFN"])
+            self.assertEqual(len(axis.patches), 2)
+            self.assertEqual([len(points.get_offsets()) for points in axis.collections], [6, 6])
+            self.assertEqual(axis.get_xlabel(), "Variante")
+            self.assertEqual(axis.get_ylabel(), label)
+            figure.clear()
+
     def test_reporting_excludes_unpaired_failures_and_preserves_sizes(self):
         rows = []
         for index, size in enumerate([20, 40]):
@@ -199,7 +297,7 @@ class DashboardTests(unittest.TestCase):
                 rows.append({"dataset": "test", "variant": "clean", "partition_id": str(index),
                              "test_sha256": "same", "split_seed": 42, "n_train_selected": size,
                              "train_size_requested": size, "model": model, "status": "completed",
-                             "metric.f1": metric, "training_seconds": 0.1})
+                             "metric.f1": metric, "training_seconds": 0.1, "duration_seconds": 0.2})
         rows.append({**rows[0], "partition_id": "unpaired", "metric.f1": 0.01})
         rows.append({**rows[1], "partition_id": "unpaired", "status": "failed"})
         frame = pd.DataFrame(rows)
@@ -208,7 +306,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(aggregate_results(paired)), 4)
         self.assertTrue((paired_differences(paired)["metric.f1"].round(3) == 0.2).all())
         images = comparison_figures(frame)
-        self.assertEqual(set(images), {"metrics", "timings", "paired_differences"})
+        self.assertEqual(set(images), {"metric_f1", "timings", "training_seconds"})
         self.assertTrue(all(image.startswith(b"\x89PNG") for image in images.values()))
         frame["status"] = "failed"
         self.assertEqual(comparison_figures(frame), {})
@@ -241,7 +339,7 @@ class DashboardTests(unittest.TestCase):
             self.assertTrue(frame["decision_threshold"].notna().all())
             client = mlflow.MlflowClient(tracking_uri=uri)
             artifacts = {item.path for item in client.list_artifacts(progress["run_id"], "comparison")}
-            self.assertIn("comparison/metrics.png", artifacts)
+            self.assertIn("comparison/metric_f1.png", artifacts)
             children = client.search_runs([summary["experiment_id"]],
                                          filter_string=f"tags.mlflow.parentRunId = '{progress['run_id']}'")
             self.assertEqual(len(children), 2)
